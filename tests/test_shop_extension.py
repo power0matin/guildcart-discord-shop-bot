@@ -7,7 +7,13 @@ import discord
 from discord.ext import commands
 
 from guildcart.app import COG_MODULES, create_bot
-from guildcart.cogs.shop import ShopCog, is_shop_admin
+from guildcart.cogs.shop import (
+    PersistentTicketView,
+    ShopCog,
+    decode_ticket_metadata,
+    encode_ticket_metadata,
+    is_shop_admin,
+)
 from guildcart.settings import Settings
 
 
@@ -44,6 +50,28 @@ class ShopExtensionTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             await bot.close()
+
+    async def test_ticket_controls_are_persistent_and_metadata_round_trips(self):
+        settings = Settings.from_environment()
+        view = PersistentTicketView(settings)
+
+        self.assertTrue(view.is_persistent())
+        self.assertEqual(
+            {item.custom_id for item in view.children},
+            {"guildcart:ticket:pay", "guildcart:ticket:close"},
+        )
+
+        topic = encode_ticket_metadata(123456789, "Priority Plan", "$9.99")
+        self.assertLessEqual(len(topic), 1024)
+        self.assertEqual(
+            decode_ticket_metadata(topic),
+            {
+                "owner_id": 123456789,
+                "plan_label": "Priority Plan",
+                "price_label": "$9.99",
+            },
+        )
+        self.assertIsNone(decode_ticket_metadata("invalid-topic"))
 
     async def test_shop_admin_check_requires_admin_or_configured_role(self):
         admin = SimpleNamespace(

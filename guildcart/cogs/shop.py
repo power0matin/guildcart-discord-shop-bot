@@ -1,6 +1,8 @@
 """Discord shop Cog: product selection, tickets, and manual order review."""
 
 import asyncio
+import base64
+import json
 import logging
 import random
 import sqlite3
@@ -240,16 +242,132 @@ class PaymentModal(Modal):
         )
 
 
+_TICKET_TOPIC_PREFIX = "guildcart-ticket:v1:"
+_TICKET_PAY_CUSTOM_ID = "guildcart:ticket:pay"
+_TICKET_CLOSE_CUSTOM_ID = "guildcart:ticket:close"
+
+
+def encode_ticket_metadata(owner_id: int, plan_label: str, price_label: str) -> str:
+    payload = json.dumps(
+        {"owner_id": owner_id, "plan_label": plan_label, "price_label": price_label},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    return _TICKET_TOPIC_PREFIX + encoded
+
+
+def decode_ticket_metadata(topic: str | None) -> dict | None:
+    if not topic or not topic.startswith(_TICKET_TOPIC_PREFIX):
+        return None
+    encoded = topic[len(_TICKET_TOPIC_PREFIX):]
+    try:
+        padded = encoded + "=" * (-len(encoded) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        owner_id = int(payload["owner_id"])
+        plan_label = str(payload["plan_label"])
+        price_label = str(payload["price_label"])
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+    if owner_id <= 0 or not plan_label or not price_label:
+        return None
+    return {
+        "owner_id": owner_id,
+        "plan_label": plan_label,
+        "price_label": price_label,
+    }
+
+
+class PersistentTicketView(View):
+    """Persistent ticket controls; metadata is recovered from the channel topic."""
+
+    def __init__(self, settings: Settings):
+        super().__init__(timeout=None)
+        self.settings = settings
+
+        pay_button = Button(
+            label=settings.btn_pay_label,
+            style=discord.ButtonStyle.primary,
+            custom_id=_TICKET_PAY_CUSTOM_ID,
+        )
+        pay_button.callback = self.pay_callback
+        self.add_item(pay_button)
+
+        close_button = Button(
+            label=settings.btn_close_label,
+            style=discord.ButtonStyle.danger,
+            custom_id=_TICKET_CLOSE_CUSTOM_ID,
+        )
+        close_button.callback = self.close_callback
+        self.add_item(close_button)
+
+    async def _ticket_context(self, interaction: discord.Interaction):
+        channel = interaction.channel
+        if not isinstance(channel, discord.TextChannel):
+            return None, None
+        metadata = decode_ticket_metadata(channel.topic)
+        if metadata is None:
+            return channel, None
+        return channel, metadata
+
+    async def pay_callback(self, interaction: discord.Interaction) -> None:
+        channel, metadata = await self._ticket_context(interaction)
+        if channel is None or metadata is None:
+            await interaction.response.send_message(
+                "This ticket is missing valid metadata. Please contact shop staff.",
+                ephemeral=True,
+            )
+            return
+        if interaction.user.id != metadata["owner_id"]:
+            await interaction.response.send_message(
+                "Only the customer who opened this ticket can submit payment details.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(
+            PaymentModal(
+                metadata["plan_label"],
+                metadata["price_label"],
+                channel.id,
+                settings=self.settings,
+            )
+        )
+
+    async def close_callback(self, interaction: discord.Interaction) -> None:
+        channel, metadata = await self._ticket_context(interaction)
+        if channel is None or metadata is None:
+            await interaction.response.send_message(
+                "This ticket is missing valid metadata. Please contact shop staff.",
+                ephemeral=True,
+            )
+            return
+        if (
+            interaction.user.id != metadata["owner_id"]
+            and not is_shop_admin(interaction.user, self.settings.admin_role_name)
+        ):
+            await interaction.response.send_message(
+                "Only the ticket owner or shop staff can close this ticket.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message("Closing this ticket.", ephemeral=True)
+        await channel.delete(reason="Ticket closed by customer or shop staff")
+
+
 class ShopCog(commands.Cog):
     """Shopfront, order queue, and manual review commands."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.settings = getattr(bot, "settings", None) or Settings.from_environment()
+        self._ticket_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self._category_lock = asyncio.Lock()
         self.plan_options = [
             discord.SelectOption(label=item["label"], value=item["value"])
             for item in load_plan_entries(self.settings.config_path)
         ]
+
+    async def cog_load(self) -> None:
+        self.bot.add_view(PersistentTicketView(self.settings))
 
     async def _require_admin(self, ctx: commands.Context) -> bool:
         if ctx.guild is not None and is_shop_admin(ctx.author, self.settings.admin_role_name):
@@ -268,7 +386,7 @@ class ShopCog(commands.Cog):
             title=self.settings.shop_title, description=self.settings.shop_description, color=discord.Color.blue()
         )
         embed.set_footer(text=self.settings.shop_footer)
-        view = View(timeout=None)
+        view = View(timeout=300)
 
         if self.settings.telegram_shop_url:
             view.add_item(
@@ -297,36 +415,70 @@ class ShopCog(commands.Cog):
                 )
                 return
 
-            category = discord.utils.get(guild.categories, name=self.settings.category_name)
-            if category is None:
-                category = await guild.create_category(
-                    self.settings.category_name,
-                    overwrites={
-                        guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                        guild.me: discord.PermissionOverwrite(view_channel=True),
-                    },
-                )
-
-            overwrites = {
-                guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                author: discord.PermissionOverwrite(
-                    view_channel=True, send_messages=True, read_messages=True
-                ),
-                guild.me: discord.PermissionOverwrite(
-                    view_channel=True, send_messages=True, read_messages=True
-                ),
-            }
-            admin_role = discord.utils.get(guild.roles, name=self.settings.admin_role_name)
-            if admin_role:
-                overwrites[admin_role] = discord.PermissionOverwrite(
-                    view_channel=True, send_messages=True, read_messages=True
-                )
-
-            ticket_channel = await category.create_text_channel(
-                name=generate_ticket_name(author, self.settings.ticket_name_template),
-                overwrites=overwrites,
-                reason=f"Shop order ticket for {author.name} ({author.id})",
+            ticket_lock = self._ticket_locks.setdefault(
+                (guild.id, author.id), asyncio.Lock()
             )
+            async with ticket_lock:
+                category = discord.utils.get(
+                    guild.categories, name=self.settings.category_name
+                )
+                if category is None:
+                    async with self._category_lock:
+                        category = discord.utils.get(
+                            guild.categories, name=self.settings.category_name
+                        )
+                        if category is None:
+                            category = await guild.create_category(
+                                self.settings.category_name,
+                                overwrites={
+                                    guild.default_role: discord.PermissionOverwrite(
+                                        view_channel=False
+                                    ),
+                                    guild.me: discord.PermissionOverwrite(
+                                        view_channel=True
+                                    ),
+                                },
+                            )
+
+                existing_ticket = None
+                for channel in guild.text_channels:
+                    if channel.category_id != category.id:
+                        continue
+                    metadata = decode_ticket_metadata(channel.topic)
+                    if metadata and metadata["owner_id"] == author.id:
+                        existing_ticket = channel
+                        break
+
+                if existing_ticket is not None:
+                    await interaction.followup.send(
+                        f"You already have an open ticket: {existing_ticket.mention}",
+                        ephemeral=True,
+                    )
+                    return
+
+                overwrites = {
+                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    author: discord.PermissionOverwrite(
+                        view_channel=True, send_messages=True, read_messages=True
+                    ),
+                    guild.me: discord.PermissionOverwrite(
+                        view_channel=True, send_messages=True, read_messages=True
+                    ),
+                }
+                admin_role = discord.utils.get(
+                    guild.roles, name=self.settings.admin_role_name
+                )
+                if admin_role:
+                    overwrites[admin_role] = discord.PermissionOverwrite(
+                        view_channel=True, send_messages=True, read_messages=True
+                    )
+
+                ticket_channel = await category.create_text_channel(
+                    name=generate_ticket_name(author, self.settings.ticket_name_template),
+                    topic=encode_ticket_metadata(author.id, plan_label, price_label),
+                    overwrites=overwrites,
+                    reason=f"Shop order ticket for {author.name} ({author.id})",
+                )
             ticket_embed = discord.Embed(
                 title="GuildCart | Order Ticket",
                 description=(
@@ -337,41 +489,7 @@ class ShopCog(commands.Cog):
                 timestamp=datetime.now(timezone.utc),
             )
 
-            ticket_view = View(timeout=None)
-            pay_button = Button(label=self.settings.btn_pay_label, style=discord.ButtonStyle.primary)
-
-            async def pay_callback(button_interaction: discord.Interaction):
-                if button_interaction.user.id != author.id:
-                    await button_interaction.response.send_message(
-                        "Only the customer who opened this ticket can submit payment details.",
-                        ephemeral=True,
-                    )
-                    return
-                await button_interaction.response.send_modal(
-                    PaymentModal(plan_label, price_label, ticket_channel.id, settings=self.settings)
-                )
-
-            pay_button.callback = pay_callback
-            ticket_view.add_item(pay_button)
-            close_button = Button(label=self.settings.btn_close_label, style=discord.ButtonStyle.danger)
-
-            async def close_callback(close_interaction: discord.Interaction):
-                if (
-                    close_interaction.user.id != author.id
-                    and not is_shop_admin(close_interaction.user, self.settings.admin_role_name)
-                ):
-                    await close_interaction.response.send_message(
-                        "Only the ticket owner or shop staff can close this ticket.",
-                        ephemeral=True,
-                    )
-                    return
-                await close_interaction.response.defer()
-                await ticket_channel.delete(
-                    reason="Ticket closed by customer or shop staff"
-                )
-
-            close_button.callback = close_callback
-            ticket_view.add_item(close_button)
+            ticket_view = PersistentTicketView(self.settings)
             await ticket_channel.send(
                 content=f"Hello {author.mention}!", embed=ticket_embed, view=ticket_view
             )
